@@ -46,15 +46,7 @@ export class Wots {
     }
 
     getKeyLength() {
-        return Math.ceil(this.messageBits / this.windowBits);
-    }
-
-    getChecksumBits() {
-        return this.windowBits + Math.ceil(Math.log2(this.getKeyLength()));
-    }
-
-    getChecksumKeyLength() {
-        return Math.ceil(this.getChecksumBits() / this.checksumWindowBits);
+        return this.getMessageKeyLength() + this.getChecksumKeyLength();
     }
 
     getMaxChecksum() {
@@ -67,9 +59,21 @@ export class Wots {
         return maxChecksum;
     }
 
+    getChecksumBits() {
+        return this.windowBits + Math.ceil(Math.log2(this.getMessageKeyLength()));
+    }
+
+    getChecksumKeyLength() {
+        return Math.ceil(this.getChecksumBits() / this.checksumWindowBits);
+    }
+
+    getMessageKeyLength() {
+        return Math.ceil(this.messageBits / this.windowBits);
+    }
+
     genKey() {
         const key = [];
-        for(let i = 0; i < this.getKeyLength(); i++) {
+        for(let i = 0; i < this.getMessageKeyLength(); i++) {
             key.push(randomBytes(this.preimageBytes));
         }
         for(let i = 0; i < this.getChecksumKeyLength(); i++) {
@@ -82,7 +86,7 @@ export class Wots {
         const publicKey = [];
 
         let leavesBits = this.messageBits;
-        for(let i = 0; i < this.getKeyLength(); i++) {
+        for(let i = 0; i < this.getMessageKeyLength(); i++) {
             let bits = Math.min(this.windowBits, leavesBits);
             leavesBits -= bits;
             let hash = key[i];
@@ -93,7 +97,7 @@ export class Wots {
         }
 
         let leavesChecksumBits = this.getChecksumBits();
-        const offset = this.getKeyLength();
+        const offset = this.getMessageKeyLength();
         for(let i = 0; i < this.getChecksumKeyLength(); i++) {
             let bits = Math.min(this.checksumWindowBits, leavesChecksumBits);
             leavesChecksumBits -= bits;
@@ -107,6 +111,108 @@ export class Wots {
         return publicKey;
     }
 
+    /**
+     * Expects an array of expected final hashes on the alt stack
+     *
+     * @return {Buffer<ArrayBuffer>}
+     */
+    toOutputScriptWithoutKey() {
+        const script = [Script.encode([
+            "OP_0", //Checksum
+            "OP_0", //Value
+            "TOALTSTACK",
+            "TOALTSTACK",
+        ])];
+
+        let leavesBits = this.messageBits;
+
+        //Message signing
+        for(let e = 0; e < this.getMessageKeyLength(); e++) {
+            const shouldAddDouble = e !== this.getMessageKeyLength() - 1;
+
+            let bits = Math.min(this.windowBits, leavesBits);
+            leavesBits -= bits;
+
+            script.push(Script.encode([
+                "OP_0", //Value
+            ]));
+
+            for(let i = 0; i < bits; i++) {
+                script.push(scriptHashStage(this.getHashFnScript(Math.pow(2, i)), Math.pow(2, i)));
+            }
+            // <preimage> <s'>
+
+            script.push(Script.encode([
+                "FROMALTSTACK", //Load total value <s'> <s>
+                "OVER", //<s'> <s> <s'>
+                "FROMALTSTACK", //Load checksum <s'> <s> <s'> <c>
+                "FROMALTSTACK", //Load expected hash <preimage> <s'> <s> <s'> <c> <hash>
+                "OP_5",
+                "ROLL", //<s'> <s> <s'> <c> <hash> <preimage>
+                "EQUALVERIFY", //<s'> <s> <s'> <c>
+                "ADD", //<s'> <s> <s' + c>
+                "TOALTSTACK", //Save checksum <s'> <s>
+                "ADD", //<s' + s>
+            ]));
+
+            if(shouldAddDouble) script.push(scriptShiftLeft(bits));
+
+            script.push(Script.encode([
+                "TOALTSTACK" //Save total value
+            ]));
+        }
+
+        script.push(Script.encode([
+            "OP_0" // <c'>
+        ]));
+
+        //Checksum signing
+        let leavesChecksumBits = this.getChecksumBits();
+        for(let e = 0; e < this.getChecksumKeyLength(); e++) {
+            const last = e === this.getChecksumKeyLength() - 1;
+
+            let bits = Math.min(this.checksumWindowBits, leavesChecksumBits);
+            leavesChecksumBits -= bits;
+
+            for (let i = 0; i < bits; i++) {
+                script.push(scriptHashStage(
+                    this.getHashFnScript(Math.pow(2, i)),
+                    Math.pow(2, leavesChecksumBits + i)
+                ));
+            }
+            // <preimage> <c'>
+
+            script.push(Script.encode([
+                "FROMALTSTACK", // <preimage> <c'> <s>
+                "FROMALTSTACK", // <preimage> <c'> <s> <c>
+                "FROMALTSTACK", // <preimage> <c'> <s> <c> <hash>
+                "OP_4",
+                "ROLL", // <c'> <s> <c> <hash> <preimage>
+                "EQUALVERIFY",
+                ...(last ? [] : [
+                    "TOALTSTACK",
+                    "TOALTSTACK"
+                ])
+            ]));
+
+            // <c'>
+            // or when last:
+            // <c'> <s> <c>
+        }
+
+        // <c'> <s> <c>
+        script.push(Script.encode([
+            "ROT", // <s> <c> <c'>
+            "ADD", // <s> <c + c'>
+            this.getMaxChecksum(),
+            "EQUALVERIFY",
+        ]));
+
+        //<s>
+
+        return Buffer.concat(script);
+    }
+
     toOutputScript(publicKey) {
         const script = [Script.encode([
             "OP_0", //Checksum
@@ -118,8 +224,8 @@ export class Wots {
         let leavesBits = this.messageBits;
 
         //Message signing
-        for(let e = 0; e < this.getKeyLength(); e++) {
-            const shouldAddDouble = e !== this.getKeyLength() - 1;
+        for(let e = 0; e < this.getMessageKeyLength(); e++) {
+            const shouldAddDouble = e !== this.getMessageKeyLength() - 1;
 
             let bits = Math.min(this.windowBits, leavesBits);
             leavesBits -= bits;
@@ -160,7 +266,7 @@ export class Wots {
         ]));
 
         //Checksum signing
-        const offset = this.getKeyLength();
+        const offset = this.getMessageKeyLength();
         let leavesChecksumBits = this.getChecksumBits();
         for(let e = 0; e < this.getChecksumKeyLength(); e++) {
             let bits = Math.min(this.checksumWindowBits, leavesChecksumBits);
@@ -208,7 +314,7 @@ export class Wots {
 
         let checksum = 0;
 
-        for(let e = 0; e < this.getKeyLength(); e++) {
+        for(let e = 0; e < this.getMessageKeyLength(); e++) {
             let bits = Math.min(this.windowBits, leavesBits);
             leavesBits -= bits;
 
@@ -233,7 +339,7 @@ export class Wots {
             ]));
         }
 
-        const offset = this.getKeyLength();
+        const offset = this.getMessageKeyLength();
         const signChecksum = this.getMaxChecksum() - checksum;
         let checksumBinary = signChecksum.toString(2).padStart(this.getChecksumBits(), "0");
         let leavesChecksumBits = this.getChecksumBits();
